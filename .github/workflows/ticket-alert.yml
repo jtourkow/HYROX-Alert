@@ -1,0 +1,55 @@
+name: HYROX Ticket Monitor
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      debug:
+        description: "Print matched page text to logs"
+        type: boolean
+        default: false
+      test_email:
+        description: "Send a test email to verify Gmail SMTP"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  check-tickets:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          pip install playwright
+          playwright install chromium
+          playwright install-deps chromium
+
+      - name: Check HYROX ticket page
+        env:
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          ALERT_TO_EMAIL: jcararas@gmail.com
+          DEBUG: ${{ github.event.inputs.debug == 'true' && '1' || '0' }}
+          TEST_EMAIL: ${{ github.event.inputs.test_email == 'true' && '1' || '0' }}
+        run: python monitor.py
+
+      - name: Save alert state if changed
+        run: |
+          if [ -n "$(git status --porcelain state.txt 2>/dev/null)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add state.txt
+            git commit -m "chore: update ticket alert state"
+            git push
+          fi
