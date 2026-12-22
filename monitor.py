@@ -2,6 +2,7 @@ import os
 import re
 import smtplib
 import sys
+import time
 from email.message import EmailMessage
 from pathlib import Path
 
@@ -11,22 +12,32 @@ URL = "https://usa.hyrox.com/tickets/6ae9ed7c0d921b7c5db5a99b"
 TO_EMAIL = os.environ.get("ALERT_TO_EMAIL", "jcararas@gmail.com")
 STATE_FILE = Path("state.txt")
 
-# Phrases indicating the ticket is NOT currently purchasable
+# Phrases indicating a ticket is NOT purchasable
 UNAVAILABLE_PATTERNS = re.compile(
     r"\b(sold\s*out|unavailable|waitlist|wait\s*list|coming\s*soon|"
     r"not\s*(currently\s*)?available|sales?\s*ended|closed|off\s*sale|notify\s*me)\b",
     re.IGNORECASE,
 )
 
-# Phrases indicating the ticket CAN be purchased
-AVAILABLE_PATTERNS = re.compile(
-    r"\b(buy(\s*now|\s*tickets?)?|add\s*to\s*cart|select(\s*tickets?)?|"
-    r"register(\s*now)?|book(\s*now)?|get\s*tickets?|checkout|available|in\s*stock|on\s*sale)\b",
+# Text patterns on enabled buttons/links that indicate an actual purchase action
+BUY_CONTROL_PATTERNS = re.compile(
+    r"\b(buy(\s*now|\s*tickets?)?|add(\s*to\s*cart)?|checkout|register(\s*now)?|"
+    r"book(\s*now)?|get\s*tickets?|continue|proceed|select\s*(ticket|wave|slot))\b",
     re.IGNORECASE,
 )
 
-# Exclude other divisions that also contain "women" and "open"
-EXCLUDE_PATTERNS = re.compile(r"\b(doubles|relay|pro)\b", re.IGNORECASE)
+# Text patterns indicating live inventory when no obvious buy button label exists
+AVAILABLE_TEXT_PATTERNS = re.compile(
+    r"\b(on\s*sale|in\s*stock|available\s*now|tickets?\s*available|spots?\s*available)\b",
+    re.IGNORECASE,
+)
+
+# Filter/navigation labels to ignore so enabled toggle buttons don't false-positive
+FILTER_LABELS = re.compile(
+    r"^\s*(singles?|doubles|relay|open|pro|women(?:'?s)?|men(?:'?s)?|"
+    r"mixed|adaptive|age\s*group|back|reset|clear)\s*$",
+    re.IGNORECASE,
+)
 
 
 def send_email(subject: str, body: str) -> None:
@@ -47,7 +58,115 @@ def send_email(subject: str, body: str) -> None:
     print(f"Email sent to {TO_EMAIL}: {subject}")
 
 
-def extract_page_snapshot(url: str) -> tuple[str, list[dict]]:
+def snapshot_role_groups(page) -> list[dict]:
+    """Capture every div[role='group'] along with its text, HTML, and controls."""
+    return page.evaluate(
+        r"""() => {
+          return Array.from(document.querySelectorAll('div[role="group"]')).map((el, idx) => {
+            const text = (el.innerText || '').replace(/\s+/g, ' ').trim();
+            const html = (el.innerHTML || '').replace(/\s+/g, ' ').trim();
+            const controls = Array.from(
+              el.querySelectorAll('button, a, select, input[type="number"]')
+            ).map(c => ({
+              tag: c.tagName.toLowerCase(),
+              text: (c.innerText || c.value || '').replace(/\s+/g, ' ').trim(),
+              ariaLabel: (c.getAttribute('aria-label') || '').trim(),
+              disabled: !!c.disabled || c.getAttribute('aria-disabled') === 'true'
+            }));
+            return { idx, text, html, controls };
+          });
+        }"""
+    )
+
+
+def click_step(
+    page,
+    step_name: str,
+    exact_pattern: str,
+    loose_pattern: str,
+    exclude_pattern: str | None = None,
+    allow_disabled_exit: bool = False,
+) -> tuple[str, bool]:
+    """
+    Wait for and click a step option (e.g., 'singles', 'open', 'women').
+    Returns (description, was_disabled).
+    """
+    roles = ["button", "tab", "radio", "option", "link"]
+    exact_re = re.compile(exact_pattern, re.IGNORECASE)
+    loose_re = re.compile(loose_pattern, re.IGNORECASE)
+    exclude_re = re.compile(exclude_pattern, re.IGNORECASE) if exclude_pattern else None
+
+    start = time.monotonic()
+    deadline = start + 15.0
+    fallback_after = start + 5.0
+
+    def try_locator(loc, label_prefix: str) -> tuple[str, bool] | None:
+        count = loc.count()
+        for i in range(count):
+            el = loc.nth(i)
+            try:
+                if not el.is_visible():
+                    continue
+                text = (el.inner_text() or "").replace("\n", " ").strip()
+                aria = (el.get_attribute("aria-label") or "").strip()
+                combined = f"{text} {aria}".strip()
+                if not combined or len(combined) > 80:
+                    continue
+                if exclude_re and exclude_re.search(combined):
+                    continue
+
+                is_disabled = (not el.is_enabled()) or (
+                    el.get_attribute("aria-disabled") == "true"
+                )
+                if is_disabled:
+                    if allow_disabled_exit:
+                        return (f"{label_prefix}='{combined}' (disabled)", True)
+                    continue
+
+                el.scroll_into_view_if_needed()
+                el.click()
+                page.wait_for_timeout(900)
+                return (f"{label_prefix}='{combined}'", False)
+            except Exception:
+                continue
+        return None
+
+    while time.monotonic() < deadline:
+        # 1. Prefer exact ARIA roles
+        for role in roles:
+            hit = try_locator(page.get_by_role(role, name=exact_re), f"role={role}")
+            if hit:
+                return hit
+
+        # 2. Try styled <label> elements (common inside role="group" radio pickers)
+        hit = try_locator(page.locator("label").filter(has_text=exact_re), "label")
+        if hit:
+            return hit
+
+        # 3. Loose ARIA roles (e.g., "HYROX Open" or "Singles (Solo)")
+        for role in roles:
+            hit = try_locator(page.get_by_role(role, name=loose_re), f"role={role}")
+            if hit:
+                return hit
+
+        # 4. After 5s, fall back to any short visible text element
+        if time.monotonic() >= fallback_after:
+            hit = try_locator(page.locator("label").filter(has_text=loose_re), "label")
+            if hit:
+                return hit
+            hit = try_locator(page.get_by_text(exact_re), "text")
+            if hit:
+                return hit
+            hit = try_locator(page.get_by_text(loose_re), "text")
+            if hit:
+                return hit
+
+        page.wait_for_timeout(500)
+
+    raise RuntimeError(f"Could not find clickable element for step '{step_name}'.")
+
+
+def fetch_after_selections(url: str) -> dict:
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         try:
@@ -63,64 +182,110 @@ def extract_page_snapshot(url: str) -> tuple[str, list[dict]]:
             try:
                 page.goto(url, wait_until="networkidle", timeout=30000)
             except PlaywrightTimeoutError:
-                # Some ticketing widgets keep background requests open
                 page.wait_for_timeout(4000)
 
-            page.wait_for_timeout(2500)
-            body_text = page.inner_text("body")
-            cards = page.evaluate(
-                """() => {
-                  const elements = Array.from(
-                    document.querySelectorAll('div, li, tr, section, article')
-                  );
-                  const matches = elements.filter(el => {
-                    const text = (el.innerText || '').replace(/\\s+/g, ' ').trim();
-                    if (!text || text.length > 700) return false;
-                    const lower = text.toLowerCase();
-                    return lower.includes('women') && lower.includes('open');
-                  });
-                  const innermost = matches.filter(
-                    el => !matches.some(other => other !== el && el.contains(other))
-                  );
-                  return innermost.map(el => ({
-                    text: (el.innerText || '').replace(/\\s+/g, ' ').trim(),
-                    controls: Array.from(el.querySelectorAll('button, a')).map(c => ({
-                      text: (c.innerText || '').replace(/\\s+/g, ' ').trim(),
-                      disabled: !!c.disabled || c.getAttribute('aria-disabled') === 'true'
-                    }))
-                  }));
-                }"""
+            page.wait_for_timeout(2000)
+            initial_body = page.inner_text("body")
+            lower_initial = initial_body.lower()
+            if (
+                len(initial_body.strip()) < 50
+                or "just a moment" in lower_initial
+                or "access denied" in lower_initial
+            ):
+                return {"blocked": True, "body_sample": initial_body[:1500]}
+
+            groups_before = snapshot_role_groups(page)
+            html_before = {g["html"] for g in groups_before}
+            click_log = []
+
+            desc, _ = click_step(
+                page,
+                step_name="singles",
+                exact_pattern=r"^\s*singles?\s*$",
+                loose_pattern=r"\bsingles?\b",
+                exclude_pattern=r"\b(doubles|relay|team|spectator)\b",
             )
-            return body_text, cards
+            click_log.append(f"1. singles -> {desc}")
+
+            desc, _ = click_step(
+                page,
+                step_name="open",
+                exact_pattern=r"^\s*open\s*$",
+                loose_pattern=r"\bopen\b",
+                exclude_pattern=r"\b(doubles|relay|pro|adaptive|spectator)\b",
+            )
+            click_log.append(f"2. open -> {desc}")
+
+            desc, women_disabled = click_step(
+                page,
+                step_name="women",
+                exact_pattern=r"^\s*women(?:'?s)?\s*$",
+                loose_pattern=r"\bwomen(?:'?s)?\b",
+                exclude_pattern=r"\b(doubles|relay|pro|mixed|spectator)\b",
+                allow_disabled_exit=True,
+            )
+            click_log.append(f"3. women -> {desc}")
+
+            # Wait briefly for div[role="group"] to finish its dynamic DOM update
+            groups_after = snapshot_role_groups(page)
+            if not women_disabled:
+                settle_deadline = time.monotonic() + 5.0
+                while time.monotonic() < settle_deadline:
+                    groups_after = snapshot_role_groups(page)
+                    if any(g["html"] not in html_before for g in groups_after):
+                        page.wait_for_timeout(1200)
+                        groups_after = snapshot_role_groups(page)
+                        break
+                    page.wait_for_timeout(400)
+
+            changed_groups = [g for g in groups_after if g["html"] not in html_before]
+
+            return {
+                "blocked": False,
+                "women_disabled": women_disabled,
+                "click_log": click_log,
+                "groups_before_count": len(groups_before),
+                "groups_after": groups_after,
+                "changed_groups": changed_groups,
+                "body_sample": page.inner_text("body")[:2000],
+            }
         finally:
             browser.close()
 
 
-def is_card_available(card: dict) -> bool:
-    text = card["text"]
-    if EXCLUDE_PATTERNS.search(text):
+def is_group_available(group: dict) -> bool:
+    text = group["text"]
+    lower = text.lower()
+    if len(text) < 5:
+        return False
+    # Ignore spectator-only blocks if they don't mention women
+    if "spectator" in lower and "women" not in lower:
         return False
 
-    controls = card.get("controls", [])
-    has_enabled_action = any(
-        (not c["disabled"])
-        and (
-            c["text"].strip() == "+"
-            or bool(AVAILABLE_PATTERNS.search(c["text"]))
-        )
-        and not bool(UNAVAILABLE_PATTERNS.search(c["text"]))
-        for c in controls
-    )
+    has_enabled_buy = False
+    for c in group.get("controls", []):
+        if c["disabled"]:
+            continue
+        label = (c["text"] or c["ariaLabel"]).strip()
+        if FILTER_LABELS.match(label):
+            continue
+        if UNAVAILABLE_PATTERNS.search(label):
+            continue
+        if (
+            label == "+"
+            or c["tag"] in ("select", "input")
+            or bool(BUY_CONTROL_PATTERNS.search(label))
+        ):
+            has_enabled_buy = True
+            break
 
-    if UNAVAILABLE_PATTERNS.search(text) and not has_enabled_action:
-        return False
-
-    if has_enabled_action:
+    if has_enabled_buy:
         return True
 
-    return bool(AVAILABLE_PATTERNS.search(text)) and not bool(
-        UNAVAILABLE_PATTERNS.search(text)
-    )
+    if UNAVAILABLE_PATTERNS.search(text):
+        return False
+
+    return bool(AVAILABLE_TEXT_PATTERNS.search(text))
 
 
 def main() -> int:
@@ -134,46 +299,60 @@ def main() -> int:
         )
         return 0
 
-    body_text, cards = extract_page_snapshot(URL)
-    lower_body = body_text.lower()
+    try:
+        result = fetch_after_selections(URL)
+    except Exception as exc:
+        print(f"Navigation/click failed: {exc}")
+        return 1
 
-    if (
-        len(body_text.strip()) < 50
-        or "just a moment" in lower_body
-        or "access denied" in lower_body
-    ):
+    if result["blocked"]:
         print("Page appears empty or blocked by bot protection. Skipping alert.")
         if debug:
             print("--- BODY SAMPLE ---")
-            print(body_text[:1500])
+            print(result["body_sample"])
         return 1
 
+    # Prefer groups that dynamically updated after clicking; otherwise inspect all groups
+    target_groups = result["changed_groups"] or result["groups_after"]
+    available_groups = (
+        []
+        if result["women_disabled"]
+        else [g for g in target_groups if is_group_available(g)]
+    )
+
     if debug:
-        print(f"Found {len(cards)} card(s) mentioning both 'women' and 'open':")
-        for i, card in enumerate(cards, 1):
-            print(f"\n{i}")
-            print(f"    Controls: {card['controls']}")
-            print(f"    Detected available: {is_card_available(card)}")
+        print("=== CLICK LOG ===")
+        for line in result["click_log"]:
+            print(" ", line)
+        print(
+            f"\nFound {len(result['groups_after'])} div[role='group'] element(s) "
+            f"({len(result['changed_groups'])} changed after clicks):"
+        )
+        for g in result["groups_after"]:
+            changed_tag = (
+                " [CHANGED]" if g in result["changed_groups"] else ""
+            )
+            print(f"\n[group {g['idx']}]{changed_tag}")
+            print(f"  Text: {g['text'][:600]}")
+            print(f"  Controls: {g['controls']}")
+            print(f"  Detected available: {is_group_available(g)}")
+            if g in result["changed_groups"]:
+                print(f"  HTML sample: {g['html'][:1000]}")
+        print("\n--- BODY SAMPLE (POST-CLICK) ---")
+        print(result["body_sample"])
 
-        if not cards:
-            print("\nNo combined 'women'+'open' card matched. Lines containing 'women':")
-            for line in body_text.splitlines():
-                if "women" in line.lower():
-                    print("  ", line.strip())
-
-    available_cards = [c for c in cards if is_card_available(c)]
     prev_state = STATE_FILE.read_text().strip() if STATE_FILE.exists() else "unavailable"
-    new_state = "available" if available_cards else "unavailable"
+    new_state = "available" if available_groups else "unavailable"
 
     if new_state == "available" and prev_state != "available":
-        details = "\n\n".join(f"- {c['text']}" for c in available_cards[:5])
+        details = "\n\n".join(f"- {g['text'][:500]}" for g in available_groups[:5])
         send_email(
             subject="HYROX Ticket Alert: Women Open Ticket Available!",
             body=(
-                "A Women Open (solo/single) ticket appears to be on sale and available:\n\n"
+                "A Women Open Singles ticket appears to be on sale and available:\n\n"
                 f"{details}\n\n"
                 f"Buy link:\n{URL}\n\n"
-                "Note: Automated text match — confirm the category before checkout."
+                "Note: Automated check — confirm the category before checkout."
             ),
         )
         STATE_FILE.write_text("available")
@@ -181,7 +360,8 @@ def main() -> int:
         STATE_FILE.write_text("unavailable")
         print("Tickets no longer appear available. Reset state to 'unavailable'.")
     else:
-        print(f"No state change (current state: {new_state}).")
+        reason = "women option is disabled" if result["women_disabled"] else "no purchase control/status found"
+        print(f"No state change (current state: {new_state}; {reason}).")
 
     return 0
 
